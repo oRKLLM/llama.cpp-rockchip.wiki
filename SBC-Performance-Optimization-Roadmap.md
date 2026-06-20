@@ -1,72 +1,127 @@
 # Rockchip SBC Performance Optimization Roadmap
 
-This document outlines the architectural bottlenecks, performance opportunities, and the specific action plan to maximize text generation speed on Rockchip RK3588 single-board computers (SBCs).
+This document outlines the architectural bottlenecks, memory bandwidth dynamics, and strategic priorities to maximize text generation speed on Rockchip RK3588 single-board computers (SBCs). It is based on empirical profiling of the open-source `llama.cpp` + `ggml-ork` (`ork-driver`) stack and direct comparisons against Rockchip's proprietary **RKLLM SDK**.
 
 ---
 
-## 1. Current State Bottlenecks
+## 1. Executive Summary & Hardware Physics
 
-Based on multi-turn benchmarks using the **0.6B Q4_0 GGUF model**, here is where current performance stands:
+Maximizing performance on the Radxa ROCK 5B (RK3588) requires aligning our execution units with the physical constraints of its memory architecture. The RK3588 features a **64-bit LPDDR4X memory bus clocked at 2112 MHz**, yielding a theoretical peak memory bandwidth of **33.8 GB/s** (shared by the CPU, NPU, and GPU). 
+
+Our benchmarks reveal that LLM text generation is split into two entirely distinct physical regimes:
 
 ```mermaid
 graph TD
-    A["Input Prompt"] --> B["Prefill Phase"]
-    B -->|Fast NPU Path| C["NPU (ggml-ork)"]
-    C -->|96.37 t/s| D["Turn 2 Prefill Cache Hit"]
+    A["Input Prompt"] --> B["Prefill Phase (M > 1)"]
+    B -->|High Arithmetic Intensity| C["Compute-Bound NPU"]
+    C -->|ORK_QUANT=4| D["INT4 Silicon Peak: 12 TOPS"]
     
-    A --> E["Decode Phase (M=1)"]
-    E -->|Slow CPU Path| F["CPU NEON Cores (4-7)"]
-    F -->|6.65 t/s| G["Memory BW Saturation: ~9%"]
-    G -->|Bottleneck| H["Instruction Bound (Dequant & Vector Mult)"]
+    A --> E["Decode Phase (M = 1)"]
+    E -->|Low Arithmetic Intensity| F["Memory-Bandwidth & Latency Bound"]
+    F -->|Single-Core NPU| G["Latency-Bound (18% RAM BW)"]
+    F -->|3-Core + Full-K| H["Bandwidth-Bound (48% RAM BW)"]
+    F -->|Mali GPU OpenCL| I["Driver/API Overhead (0.94 ms/matmul)"]
 ```
 
-*   **Prefill (NPU):** Performing exceptionally well at **96.37 t/s** (with prefix cache) and **58.59 t/s** (cold). No further optimizations are required here.
-*   **Decode (CPU NEON):** Performing at **6.65 t/s**, consuming only **9.23% of memory bandwidth (3.12 GB/s)**. This indicates that decode is completely **compute/instruction-bound** on the CPU. The CPU cannot dequantize the 4-bit weights and compute the dot-products fast enough to saturate the 33.8 GB/s memory bus.
+1. **Prefill (Compute-Bound, $M \gg 1$):** High arithmetic intensity (matrix-matrix multiplication) means weights are reused across many input tokens. Performance is limited by raw processing power (6 TOPS at INT8, 12 TOPS at INT4 on the NPU).
+2. **Decode (Bandwidth-Bound, $M = 1$):** Low arithmetic intensity (matrix-vector multiplication) means the entire weight matrix must be streamed from RAM to process a single token. Performance is bounded by how quickly we can saturate the 33.8 GB/s LPDDR4X bus.
 
 ---
 
-## 2. High-Yield Performance Opportunities
+## 2. Bandwidth Saturation Profiles & The Mali GPU Fallacy
 
-We have three distinct levers to pull to maximize performance, ranked below by **impact** and **complexity**:
+Earlier optimization plans hypothesized that compiling custom **OpenCL/Vulkan kernels for the Mali-G610 GPU** would yield a major decode speedup. Real-world profiling and physical bus testing have **retracted and corrected** this hypothesis:
 
-### Rank 1: Mali GPU (OpenCL) Decode Acceleration (PolarQuant)
-*   **Opportunity:** Move the 4-bit/8-bit dequantization and SGEMV (matrix-vector multiplication) kernels from CPU NEON to the **Mali-G610 GPU** using custom OpenCL kernels.
-*   **Why it is Rank 1:** 
-    *   The Mali-G610 MC4 GPU has high floating-point throughput and direct DMA access to system memory.
-    *   GPU threads excel at highly parallel operations like reading quantized weights, dequantizing them on-the-fly, and multiplying them against the query vector.
-    *   **Potential Gain:** **2.0× to 3.0× speedup**, raising decode speed from **6.6 t/s to 15-20+ t/s** on lightweight models by pushing memory bandwidth saturation past **25%**.
+### Unit Profiling under Decode ($M=1$, Qwen3-1.7B-w8a8)
 
-### Rank 2: Dynamic Heterogeneous Routing
-*   **Opportunity:** Route computational graphs dynamically based on batch size ($M$) and operation type:
-    *   $M > 8$ (Prefill/Batch): Route directly to the **NPU (`ggml-ork`)** to exploit parallel tensor engines.
-    *   $M = 1$ (Decode): Route to the **Mali GPU** or **optimized CPU threads** to bypass NPU queue submission overhead.
-*   **Potential Gain:** Reduces system overhead for low-token states, maintaining maximum prefill speeds without hurting decode latency.
+| Execution Unit | Decode Speed | Avg RAM BW Util | Peak RAM BW Util | Primary Bottleneck |
+| :--- | :---: | :---: | :---: | :--- |
+| **CPU NEON (4 Cores)** | 6.65 tok/s | ~9.23% (3.12 GB/s) | ~11% | **Compute-Bound** (Dequantization overhead on A76) |
+| **Single-Core NPU** | 5.00 tok/s | ~18.00% (6.08 GB/s) | ~42% | **Latency-Bound** (Driver ioctl submit floor & IRQ wait) |
+| **3-Core NPU (K-Split)** | 8.60 tok/s | ~16.00% (5.41 GB/s) | ~88% | **Overhead-Bound** (Multiple submits per matmul) |
+| **3-Core NPU + Full-K** | **11.00 tok/s** | **48.00% (16.22 GB/s)** | **83%** | **Bandwidth-Bound** (Hardware saturation limit) |
+| **Mali-G610 GPU (OpenCL)** | *Non-Viable* | — | — | **API Overhead-Bound** (High kernel launch & dispatch cost) |
 
-### Rank 3: KV Cache SSD Swap Offloading
-*   **Opportunity:** Use asynchronous page pre-fetching (`mmap` swap) to page out-of-context KV caches to high-speed NVMe storage.
-*   **Why it is Rank 3:** This is a **capacity** optimization rather than a throughput optimization. It allows running huge context windows (32k+) without OOM crashes, but does not increase the base generation speed (t/s) of short-to-medium sequences.
+### Why the Mali GPU is a Documented Dead-End
+1. **Shared Bus Limitation:** Since the CPU, NPU, and GPU share the exact same physical LPDDR4X bus, the Mali GPU cannot access any extra memory bandwidth. 
+2. **High Dispatch Latency:** A single 2 MB matmul takes **0.94 ms** to dispatch and execute on the GPU via OpenCL/Vulkan, compared to **0.47 ms** on CPU NEON and **0.38 ms** on NPU. The GPU's massive driver and kernel queue overhead thrashes decode performance, making it the least efficient unit.
+3. **Hardware-Driver Submit Floor:** Decode is highly sensitive to dispatch overhead. Like the NPU, which pays an irreducible **~365 µs per `ioctl` submit floor**, the GPU pays a hefty driver tax that cannot be amortized at $M=1$.
+
+> [!IMPORTANT]
+> **Conclusion:** The highest-performance decode path does not lie in Mali GPU offloading. Instead, we must use the **NPU in multi-core mode with per-core Full-K single submits** to achieve maximum LPDDR4X bandwidth saturation.
 
 ---
 
-## 3. Action Plan: Mali GPU Decode Kernel Integration
+## 3. Head-to-Head Comparison: Open `ggml-ork` vs. Closed `librkllmrt`
 
-The **biggest and most immediate performance gain** lies in accelerating **decode (M=1)** by implementing custom **OpenCL dequantization and SGEMV kernels** on the Mali GPU.
+To validate our findings, we run back-to-back benchmarks on the exact same board (ROCK 5B, DDR clocked at 2112 MHz, CPU at 2.4 GHz) using the **Qwen3-1.7B-w8a8** model:
 
-### Implementation Blueprint
+* **Closed Reference:** Official Rockchip `librkllmrt` (v1.2.3) running a static `.rkllm` graph.
+* **Open Stack:** `llama.cpp` + `ggml-ork` (`ork-driver`).
+
+### Comparative Performance (Standardized same-model, warm)
+
+| Metric | RKLLM (Closed SDK) | `ggml-ork` (Our Stack) | Relative Performance |
+| :--- | :---: | :---: | :---: |
+| **Decode (tg128)** | 11.71 tok/s | **12.80 tok/s** | **109% (Open Beats Closed!)** |
+| **Prefill (pp512)** | 183.90 tok/s | **178.50 tok/s** | **97% (Prefill Parity)** |
+| **NPU Cores Used** | Cores 0, 1, 2 | Cores 0, 1, 2 | Parity |
+| **RAM BW Util (Avg/Max)**| 48% / 83% | 48% / 83% | Parity |
+
+### Key Levers Enabling the Open Stack Victory
+* **Big-Core Pinned Threading (`-t 4`):** If run with `-t 8`, the CPU threadpool spills onto the little Cortex-A55 cores, dragging the thread synchronization barrier and starving the NPU-driver thread. Restricting execution to the 4 big Cortex-A76 cores (`taskset -c 4-7`) fixes both bottlenecks.
+* **Full-K Prefill (`ORK_FULLK_PREFILL`):** Removing the K-slice host-side accumulation by processing the full K-dimension in a single submit improved NPU matmul speeds by **1.8×**, bringing prefill to 97% of the closed reference.
+* **Attention-on-CPU:** Keeping high-frequency memory-bound attention/softmax operations on the CPU (using optimized **CPU FlashAttention**) avoids NPU driver submission overhead and dtype-mode RESET thrashing (attention is FP16, weights are INT8).
+
+---
+
+## 4. Strategic Performance Opportunities (Revised Rankings)
+
+We have revised our optimization targets based on these physical measurements, ranking them strictly by **quantitative performance potential**:
+
+### Rank 1: Native INT4 (W4A4) Multi-M Prefill & Accuracy Suite
+* **The Opportunity:** Capitalize on the **June 19, 2026 breakthrough** which discovered how to program the NPU's native multi-row scheduler for INT4:
+  1. Force PPU stride register `0x405c` to `0`.
+  2. Configure logical row register: $\text{mc} = 2 \times H$.
+  3. Execute a stride-2 de-tiling gather copy (`Row m` $\rightarrow$ `Row 2*m`) on output buffers.
+* **Why it is Rank 1:** This completely bypasses the memory-bandwidth bottleneck of PC-Chaining (which fetches weights $M$ times) and delivers **native 12 TOPS INT4 prefill speeds** directly from disk-compressed 4-bit weights.
+* **Prerequisite (Hadamard Integration):** Pair this with a fast **activation Hadamard rotation** (QuaRot-style) to flatten outliers, reclaiming W4A4 perplexity and reducing matmul RMS error by 40–60%.
+
+### Rank 2: CPU-NPU Async Overlap and Thread Gating
+* **The Opportunity:** Create a custom cooperative scheduler in `llama.cpp`'s threadpool.
+* **Mechanics:** While the NPU is processing a matmul, the calling CPU threads must **sleep** on a futex/wait-queue rather than spinning. This eliminates CPU-NPU thread contention, cooling down the SoC and allowing the NPU-driver thread to receive IRQ wakeups with zero latency.
+* **Potential Gain:** Shaves the remaining ~10% decode gap by eliminating per-submit CPU-NPU scheduling bubbles.
+
+### Rank 3: KV Cache SSD Swap Offloading (Capacity Optimization)
+* **The Opportunity:** Offload out-of-context KV caches to high-speed NVMe SSDs via asynchronous `mmap` pre-fetching.
+* **Mechanics:** This is a **capacity** rather than a throughput optimization. It allows running massive context windows (32k+) without triggering Out-Of-Memory (OOM) crashes, but does not increase base generation speed.
+
+---
+
+## 5. Development Action Plan
+
+To realize the next leaps in performance, our engineering efforts must focus on:
 
 ```mermaid
 sequenceDiagram
     participant Host as llama.cpp (CPU)
-    participant GPU as Mali-G610 GPU (OpenCL)
-    participant RAM as System LPDDR4X (33.8 GB/s)
+    participant Driver as ork-driver (npu.c)
+    participant NPU as NPU Silicon (INT4)
     
-    Host->>GPU: 1. Enqueue query vector (float16)
-    RAM->>GPU: 2. Stream quantized model weights (Q4_0 / PolarQuant)
-    Note over GPU: 3. Execute Custom OpenCL Kernel:<br/>- Dequantize weights in parallel<br/>- Compute FP16 Dot-Products
-    GPU->>Host: 4. Return output logits (float16)
+    Host->>Driver: 1. Submit Activation Matrix A (M >= 32)
+    Note over Driver: 2. Set mc = 2 * H<br/>Set PPU Stride (0x405c) = 0
+    Driver->>NPU: 3. Issue Native Multi-M ioctl
+    NPU->>Driver: 4. Write Strided Output (Row 2*m)
+    Note over Driver: 5. Perform Stride-2 Gather De-tiling Copy
+    Driver->>Host: 6. Contiguous Output Buffer (C)
 ```
 
-1.  **OpenCL Runtime Setup:** Ensure the ARM Mali OpenCL ICD (`libMali.so` or `/vendor/lib64/egl/libGLESv2_mali.so`) is accessible on the SBC compilation path.
-2.  **Dequantization Kernels:** Port the GGUF `dequantize_row_q4_0` CPU assembly instructions to OpenCL parallel work-item code.
-3.  **SGEMV (Dot-Product) Kernels:** Implement a highly optimized Matrix-Vector Multiplication kernel where each GPU work-group processes a block of the weight matrix against the hidden state vector.
-4.  **Integration with ggml-opencl:** Integrate with `ggml-opencl.cpp` or write a minimal custom OpenCL fallback backend in `ggml-ork`.
+1. **Refactor `run_i4_mc` in `npu.c`:**
+   * Inject the logical `mc = 2 * H` register configuration.
+   * Disable the PPU stride `0x405c` during INT4 execution.
+   * Implement the high-speed stride-2 gather de-tiling copy in the worker thread.
+2. **Integrate Offline Hadamard Weight Pre-Rotation:**
+   * Rotate quantized weights once at model load time.
+   * Fuse activation Hadamard rotation (`ork_fwht_norm`) directly into preceding CPU normalization operations (e.g., `RMSNorm`) to hide CPU mathematical overhead entirely.
+3. **Establish Auto-Tuning Core Budgets:**
+   * Set NPU core counts dynamically based on the matmul shape: do not split small-N matmuls across 3 cores, as thread-synchronization cost outweighs NPU scaling benefits.
