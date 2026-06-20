@@ -70,6 +70,45 @@ To validate our findings, we run back-to-back benchmarks on the exact same board
 | **Prefill (pp512)** | 183.90 tok/s | **178.50 tok/s** | **97% (Prefill Parity)** |
 | **NPU Cores Used** | Cores 0, 1, 2 | Cores 0, 1, 2 | Parity |
 | **RAM BW Util (Avg/Max)**| 48% / 83% | 48% / 83% | Parity |
+### Benchmarks & Bandwidth Dynamics: Qwen3-0.6B
+
+To analyze scaling and memory bandwidth saturation on extremely lightweight architectures, we executed back-to-back tests of the **Qwen3-0.6B model** (751M parameters) across three configurations on the ROCK 5B board:
+1. **CPU-Only GGUF (`llama.cpp`):** `Q4_0` quantization (441.67 MiB on-disk), pinned to 4 Cortex-A76 cores.
+2. **NPU-Offloaded GGUF (`ggml-ork`):** `Q4_0` model running via `ORK_QUANT=8` (W8A8 fallback/chaining), pinned to Cortex-A76.
+3. **Closed NPU RKLLM (`librkllmrt`):** Official `W8A8` quantization (893.00 MB on-disk) utilizing the proprietary static graph runtime.
+
+| Metric / Configuration | CPU-Only GGUF (Q4_0) | `ggml-ork` GGUF (Q4_0, ORK_QUANT=8) | Official RKLLM (W8A8) |
+| :--- | :---: | :---: | :---: |
+| **Decode (tg128)** | **53.60 tok/s** | **44.74 tok/s** *(CPU fallback)* | **20.37 tok/s** *(NPU-bound)* |
+| **Prefill (pp512)** | **233.17 tok/s** | **202.95 tok/s** *(NPU-chained)* | **331.72 tok/s** *(NPU-static)* |
+| **Model Footprint** | 441.67 MiB (463.13 MB) | 441.67 MiB (463.13 MB) | 893.00 MB (936.38 MB) |
+| **NPU Cores Used** | None | Cores 0, 1, 2 | Cores 0, 1, 2 |
+
+#### Rigorous Memory Bandwidth Saturation Calculations
+
+The ROCK 5B's physical peak memory bandwidth is **33.8 GB/s** (64-bit LPDDR4X clocked at 2112 MHz). Under decode ($M=1$), the entire weight matrix must be streamed from RAM to process each token. We calculate real-world memory bus saturation as:
+
+$$\text{Weight Memory Traffic} = \text{Model Size (GB)} \times \text{Decode Throughput (tok/s)}$$
+$$\text{Memory Bus Saturation} = \frac{\text{Weight Memory Traffic}}{\text{Peak Bandwidth (33.8 GB/s)}} \times 100\%$$
+
+1. **CPU-Only GGUF Decode (Q4_0):**
+   * **Model Size:** $441.67 \text{ MiB} = 0.46313 \text{ GB}$
+   * **Weight Traffic:** $0.46313 \text{ GB} \times 53.60 \text{ tok/s} = 24.82 \text{ GB/s}$
+   * **Bus Saturation:** 
+     $$\frac{24.82 \text{ GB/s}}{33.8 \text{ GB/s}} = \mathbf{73.43\%}$$
+   * **Insight:** Pinned to 4 big Cortex-A76 cores, optimized ARM NEON dequantization allows the CPU to process the weights almost fast enough to saturate the physical bus.
+
+2. **Official RKLLM NPU Decode (W8A8):**
+   * **Model Size:** $893.00 \text{ MB} = 0.89300 \text{ GB}$
+   * **Weight Traffic:** $0.89300 \text{ GB} \times 20.37 \text{ tok/s} = 18.19 \text{ GB/s}$
+   * **Bus Saturation:** 
+     $$\frac{18.19 \text{ GB/s}}{33.8 \text{ GB/s}} = \mathbf{53.82\%}$$
+   * **Insight:** Even though the NPU's matrix engine is fast, it is heavily bound by the ~365 µs driver `ioctl` submission floor. Because it evaluates sequentially ($M=1$), the driver overhead keeps the NPU and the bus idle for large periods, dropping generation speed to 20.37 tok/s and saturation to 53.82%, despite using a larger W8A8 model.
+
+3. **Key Architectural Conclusions:**
+   * **CPU Decode Superiority:** For small models, CPU decode is **2.6× faster** than official NPU-based RKLLM. The CPU achieves superior memory bandwidth saturation (73.43% vs 53.82%) by entirely bypassing the NPU driver's `ioctl` latency wall.
+   * **NPU Prefill Parity:** During prefill, the batch size is large ($M \gg 1$), completely amortizing the `ioctl` submission overhead. Our open-source `ggml-ork` reaches **202.95 tok/s** (61.2% of official RKLLM's static compiled graph speed of 331.72 tok/s), demonstrating the NPU's massive parallel compute capability on 8-bit quantized weights.
+
 
 ### Key Levers Enabling the Open Stack Victory
 * **Big-Core Pinned Threading (`-t 4`):** If run with `-t 8`, the CPU threadpool spills onto the little Cortex-A55 cores, dragging the thread synchronization barrier and starving the NPU-driver thread. Restricting execution to the 4 big Cortex-A76 cores (`taskset -c 4-7`) fixes both bottlenecks.
