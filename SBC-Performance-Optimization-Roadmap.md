@@ -42,10 +42,11 @@ Earlier optimization plans hypothesized that compiling custom **OpenCL/Vulkan ke
 | **3-Core NPU + Full-K** | **11.00 tok/s** | **48.00% (16.22 GB/s)** | **83%** | **Bandwidth-Bound** (Hardware saturation limit) |
 | **Mali-G610 GPU (OpenCL)** | *Non-Viable* | — | — | **API Overhead-Bound** (High kernel launch & dispatch cost) |
 
-### Why the Mali GPU is Not a Simple Drop-In (And Its True Heterogeneous Role)
+### Why the Mali GPU is Not a Simple Drop-In (And Its True Strategic Role)
 1. **Shared Bus Limitation:** Since the CPU, NPU, and GPU share the exact same physical LPDDR4X bus, the Mali GPU cannot access any extra memory bandwidth if acting as a standalone replacement.
 2. **High Dispatch Latency:** A single 2 MB matmul takes **0.94 ms** to dispatch and execute on the GPU via OpenCL/Vulkan, compared to **0.47 ms** on CPU NEON and **0.38 ms** on NPU. 
-3. **The Multi-Device Opportunity (Going *Beyond* RKLLM):** While the GPU is a bottleneck when replacing the NPU, it represents the primary pathway to **exceed** the performance of `librkllmrt` once baseline CPU-NPU parity is met. Because even the 3-core NPU leaves the LPDDR4X bandwidth ~52% idle (averaging 48% utilization, 83% peak), a **three-way heterogeneous split (CPU + GPU + NPU)** can recruit the Mali GPU to pull from DRAM concurrently with the NPU, pushing aggregate memory bandwidth past the NPU's standalone limit.
+3. **The KV Cache Compression Opportunity (Going *Beyond* RKLLM):** Once we successfully max out our RAM bandwidth on the core CPU-NPU stack to reach baseline parity, we can enlist the Mali GPU as a specialized **KV Cache compression/decompression engine** (such as on-the-fly quantization/dequantization of keys and values, or specialized compression routines). Offloading this high-footprint task to the GPU decreases the memory-streaming overhead of the KV Cache, effectively increasing our practical token-generation throughput under LPDDR4X bandwidth limits.
+
 
 > [!NOTE]
 > **Vast Room for Pure CPU-NPU Improvement:**
@@ -94,9 +95,10 @@ We have revised our optimization targets based on these physical measurements, r
 * **Mechanics:** While the NPU is processing a matmul, the calling CPU threads must **sleep** on a futex/wait-queue rather than spinning. This eliminates CPU-NPU thread contention, cooling down the SoC and allowing the NPU-driver thread to receive IRQ wakeups with zero latency.
 * **Potential Gain:** Shaves the remaining ~10% decode gap by eliminating per-submit CPU-NPU scheduling bubbles.
 
-### Rank 3: Heterogeneous CPU+GPU+NPU Tensor Splitting (Beyond Parity)
-* **The Opportunity:** Once baseline CPU-NPU parity is achieved, we can utilize a three-way tensor split. The Mali-G610 GPU can be recruited to calculate a slice of the weight matrix concurrently with the NPU cores and CPU.
-* **Mechanics:** Since the 3-core NPU peak memory bandwidth utilization tops out around 83% (averaging 48%), running multi-device matrix multiplications will aggregate DRAM bandwidth past what the NPU can pull alone, moving us closer to the physical LPDDR4X ceiling and allowing us to exceed RKLLM runtime's limits.
+### Rank 3: GPU-Accelerated KV Cache Compression (Beyond Parity)
+* **The Opportunity:** Once we max out our RAM bandwidth saturation on the core CPU-NPU stack to reach baseline parity, we can introduce Mali GPU-accelerated KV Cache compression/decompression. 
+* **Mechanics:** Offloading key-value cache quantization, pruning, or decompression to the Mali GPU's compute shaders reduces the volume of bytes streamed from system memory during attention phases. This effectively reduces physical memory-bandwidth constraints and increases overall throughput (tok/s) on long-context runs, pushing us beyond the standard RKLLM limits.
+
 
 ### Rank 4: KV Cache SSD Swap Offloading (Capacity Optimization)
 * **The Opportunity:** Offload out-of-context KV caches to high-speed NVMe SSDs via asynchronous `mmap` pre-fetching.
