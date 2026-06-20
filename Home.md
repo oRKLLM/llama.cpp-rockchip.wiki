@@ -21,6 +21,7 @@ Welcome to the development wiki for **[llama.cpp-rockchip](https://github.com/oR
 Explore detailed technical writeups and architectural discoveries:
 
 * **[NPU Weight-Residency Decode Bypass Bug](NPU-Weight-Residency-Bypass)** — Technical breakdown of the Turn 2+ routing bug where resident weights bypassed the CPU NEON gate, leading to a catastrophic slowdown during single-token decodes ($M=1$).
+* **[Multi-Turn Decode Performance Slowdown & Resolution](Multi-Turn-Decode-Performance-Slowdown-Resolution)** — Complete analysis of the $O(n_{\text{ctx}})$ recurrent cell tail-swapping bottleneck and redundant sampler re-reservation overhead that caused deterministic Turn 2+ decode performance drops, and details of their resolutions.
 * **[NPU Physical-Path Integration Gaps & Roadmap](NPU-Physical-Path-Integration-Gaps)** — Architectural comparison between llama.cpp and low-level ork-driver, detailing the MoE expert gating bias, native INT4 multi-M scheduling, and fused Hadamard coordinate rotation.
 * **[SBC Performance Optimization Roadmap](SBC-Performance-Optimization-Roadmap)** — Memory bandwidth saturation analysis and architectural plan (CPU NEON vs. Mali-G610 OpenCL) to accelerate single-token decode ($M=1$) generation speeds.
 * **[CI ccache Optimizations](CI-ccache-Optimizations)** — Explanation of the unified rolling cache strategy in GitHub Actions that solved persistent compilation slowdowns and avoided 10 GB GHA cache eviction limits.
