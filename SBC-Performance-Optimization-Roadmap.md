@@ -42,13 +42,15 @@ Earlier optimization plans hypothesized that compiling custom **OpenCL/Vulkan ke
 | **3-Core NPU + Full-K** | **11.00 tok/s** | **48.00% (16.22 GB/s)** | **83%** | **Bandwidth-Bound** (Hardware saturation limit) |
 | **Mali-G610 GPU (OpenCL)** | *Non-Viable* | — | — | **API Overhead-Bound** (High kernel launch & dispatch cost) |
 
-### Why the Mali GPU is a Documented Dead-End
-1. **Shared Bus Limitation:** Since the CPU, NPU, and GPU share the exact same physical LPDDR4X bus, the Mali GPU cannot access any extra memory bandwidth. 
-2. **High Dispatch Latency:** A single 2 MB matmul takes **0.94 ms** to dispatch and execute on the GPU via OpenCL/Vulkan, compared to **0.47 ms** on CPU NEON and **0.38 ms** on NPU. The GPU's massive driver and kernel queue overhead thrashes decode performance, making it the least efficient unit.
-3. **Hardware-Driver Submit Floor:** Decode is highly sensitive to dispatch overhead. Like the NPU, which pays an irreducible **~365 µs per `ioctl` submit floor**, the GPU pays a hefty driver tax that cannot be amortized at $M=1$.
+### Why the Mali GPU is Not a Simple Drop-In (And Its True Heterogeneous Role)
+1. **Shared Bus Limitation:** Since the CPU, NPU, and GPU share the exact same physical LPDDR4X bus, the Mali GPU cannot access any extra memory bandwidth if acting as a standalone replacement.
+2. **High Dispatch Latency:** A single 2 MB matmul takes **0.94 ms** to dispatch and execute on the GPU via OpenCL/Vulkan, compared to **0.47 ms** on CPU NEON and **0.38 ms** on NPU. 
+3. **The Multi-Device Opportunity (Going *Beyond* RKLLM):** While the GPU is a bottleneck when replacing the NPU, it represents the primary pathway to **exceed** the performance of `librkllmrt` once baseline CPU-NPU parity is met. Because even the 3-core NPU leaves the LPDDR4X bandwidth ~52% idle (averaging 48% utilization, 83% peak), a **three-way heterogeneous split (CPU + GPU + NPU)** can recruit the Mali GPU to pull from DRAM concurrently with the NPU, pushing aggregate memory bandwidth past the NPU's standalone limit.
 
-> [!IMPORTANT]
-> **Conclusion:** The highest-performance decode path does not lie in Mali GPU offloading. Instead, we must use the **NPU in multi-core mode with per-core Full-K single submits** to achieve maximum LPDDR4X bandwidth saturation.
+> [!NOTE]
+> **Vast Room for Pure CPU-NPU Improvement:**
+> The official RKLLM runtime achieves its top performance **without resorting to KV cache compression**. This proves that there is immense headroom for pure software, buffer, and scheduling optimization on our core CPU-NPU boundary. We have a substantial amount of foundational driver work to do just to reach stable, uncompressed parity with RKLLM before we recruit the GPU to go beyond it.
+
 
 ---
 
@@ -92,9 +94,14 @@ We have revised our optimization targets based on these physical measurements, r
 * **Mechanics:** While the NPU is processing a matmul, the calling CPU threads must **sleep** on a futex/wait-queue rather than spinning. This eliminates CPU-NPU thread contention, cooling down the SoC and allowing the NPU-driver thread to receive IRQ wakeups with zero latency.
 * **Potential Gain:** Shaves the remaining ~10% decode gap by eliminating per-submit CPU-NPU scheduling bubbles.
 
-### Rank 3: KV Cache SSD Swap Offloading (Capacity Optimization)
+### Rank 3: Heterogeneous CPU+GPU+NPU Tensor Splitting (Beyond Parity)
+* **The Opportunity:** Once baseline CPU-NPU parity is achieved, we can utilize a three-way tensor split. The Mali-G610 GPU can be recruited to calculate a slice of the weight matrix concurrently with the NPU cores and CPU.
+* **Mechanics:** Since the 3-core NPU peak memory bandwidth utilization tops out around 83% (averaging 48%), running multi-device matrix multiplications will aggregate DRAM bandwidth past what the NPU can pull alone, moving us closer to the physical LPDDR4X ceiling and allowing us to exceed RKLLM runtime's limits.
+
+### Rank 4: KV Cache SSD Swap Offloading (Capacity Optimization)
 * **The Opportunity:** Offload out-of-context KV caches to high-speed NVMe SSDs via asynchronous `mmap` pre-fetching.
 * **Mechanics:** This is a **capacity** rather than a throughput optimization. It allows running massive context windows (32k+) without triggering Out-Of-Memory (OOM) crashes, but does not increase base generation speed.
+
 
 ---
 
