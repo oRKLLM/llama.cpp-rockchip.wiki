@@ -22,5 +22,6 @@ Explore detailed technical writeups and architectural discoveries:
 
 * **[NPU Weight-Residency Decode Bypass Bug](NPU-Weight-Residency-Bypass)** — Technical breakdown of the Turn 2+ routing bug where resident weights bypassed the CPU NEON gate, leading to a catastrophic slowdown during single-token decodes ($M=1$).
 * **[NPU Physical-Path Integration Gaps & Roadmap](NPU-Physical-Path-Integration-Gaps)** — Architectural comparison between llama.cpp and low-level ork-driver, detailing the MoE expert gating bias, native INT4 multi-M scheduling, and fused Hadamard coordinate rotation.
+* **[SBC Performance Optimization Roadmap](SBC-Performance-Optimization-Roadmap)** — Memory bandwidth saturation analysis and architectural plan (CPU NEON vs. Mali-G610 OpenCL) to accelerate single-token decode ($M=1$) generation speeds.
 * **[CI ccache Optimizations](CI-ccache-Optimizations)** — Explanation of the unified rolling cache strategy in GitHub Actions that solved persistent compilation slowdowns and avoided 10 GB GHA cache eviction limits.
 * **[Benchmark Standards & Methodology](https://github.com/oRKLLM/ork-driver/wiki/Benchmark-Standards-and-Methodology)** — Link to the core profiling protocols to ensure stable, repeatable performance results.
