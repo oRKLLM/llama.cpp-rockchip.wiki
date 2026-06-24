@@ -1,5 +1,7 @@
 # NPU Physical-Path Integration Gaps & Optimization Roadmap
 
+> **Update (2026-06-24) — re-prioritized after real-model testing.** The **INT4/W4A4 "Rank 1"** item below is **not yet viable** on real models (not a near-term win): on Qwen3-1.7B/wikitext through ggml-ork, per-channel int4 (the fast 1-submit layout) is incoherent even *with* Hadamard (PPL ~104 vs CPU-Q8 ~20), and grouped int4 (coherent, PPL ~24) needs ~16 submits/matmul — slower than int8, which is already coherent *and* fast. int4 stays an open research track (a stronger SpinQuant/learned rotation could flip it); **w8a8 is the production path today.** The **MoE/expert-offload** item is likewise not viable on RK3588 as-is (submit+repack-bound). And decode-slowdown symptoms are usually **CPU big-core scheduling contention** from a co-resident server, NOT NPU single-stream — see [CPU Big-Core Contention](https://github.com/oRKLLM/ork-driver/wiki/CPU-Big-Core-Contention) and [Quantization Paths & Baselines](https://github.com/oRKLLM/ork-driver/wiki/Quantization-Paths-and-Baselines).
+
 ## Executive Summary
 
 While the `ggml-ork` backend in **llama.cpp-rockchip** delivers class-leading performance for dense INT8 models, a comparison with the raw capabilities of the underlying **ork-driver** reveals three critical integration gaps. These gaps prevent the software stack from fully exploiting the physical NPU silicon for sparse architectures (Mixture of Experts) and native 4-bit (INT4/W4A4) quantization.

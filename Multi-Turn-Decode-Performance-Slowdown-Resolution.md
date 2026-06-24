@@ -1,5 +1,7 @@
 # Multi-Turn Decode Performance Slowdown & Resolution
 
+> **Note (2026-06-24):** A *separate* decode-stall cause has since been isolated — **CPU big-core scheduling contention** from a co-resident process (e.g. an idle oRKLLM whose orchestration threads sit on the big cores and preempt ork-driver's pinned NPU-submit thread), distinct from the weight-residency / op-routing issues documented here. If decode is slow while a co-resident server is up, check CPU affinity first — see [CPU Big-Core Contention](https://github.com/oRKLLM/ork-driver/wiki/CPU-Big-Core-Contention).
+
 ## 1. Executive Summary
 
 During multi-turn conversational chat sessions on Rockchip SBCs (like the Radxa ROCK 5B powered by the RK3588), a severe performance anomaly was discovered. While the **first turn** (initial prompt prefill and first token generation) executed at full NPU/CPU speed, the **second turn** (and subsequent chat continuation turns) suffered a catastrophic slowdown. 

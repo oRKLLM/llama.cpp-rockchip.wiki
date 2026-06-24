@@ -1,5 +1,7 @@
 # Rockchip SBC Performance Optimization Roadmap
 
+> **Update (2026-06-24):** (1) **Compare only within a path.** The 178/12.8 (and closed 184/11.71) figures are the **w8a8 `.rkllm`** path; **GGUF Q8_0** on this stack ceilings at **~83 prefill / ~4 decode** (bottlenecked in ggml-ork/CPU, not ork-driver). Comparing GGUF-Q8 to the w8a8/closed numbers is apples-to-oranges — see [Quantization Paths & Baselines](https://github.com/oRKLLM/ork-driver/wiki/Quantization-Paths-and-Baselines). (2) **int4/W4A4 is not yet viable** on real models (open research track, not a near-term win; w8a8 is production). (3) A co-resident server tanking decode is **CPU big-core scheduling contention**, not the NPU — see [CPU Big-Core Contention](https://github.com/oRKLLM/ork-driver/wiki/CPU-Big-Core-Contention).
+
 This document outlines the architectural bottlenecks, memory bandwidth dynamics, and strategic priorities to maximize text generation speed on Rockchip RK3588 single-board computers (SBCs). It is based on empirical profiling of the open-source `llama.cpp` + `ggml-ork` (`ork-driver`) stack and direct comparisons against Rockchip's proprietary **RKLLM SDK**.
 
 ---

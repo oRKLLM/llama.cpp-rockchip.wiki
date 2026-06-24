@@ -1,5 +1,7 @@
 # NPU Weight-Residency Decode Bypass Bug
 
+> **Note (2026-06-24):** The residual per-submit decode cost discussed here is the NPU submission round-trip, which is real. But a *much larger* co-resident-process decode stall has since been isolated as **CPU big-core scheduling contention** (an idle co-resident server's threads on the big cores preempting ork-driver's pinned submit thread), NOT an NPU single-stream limit. Rule out core affinity before attributing slow decode to the NPU — see [CPU Big-Core Contention](https://github.com/oRKLLM/ork-driver/wiki/CPU-Big-Core-Contention).
+
 ## Executive Summary
 
 During multi-turn conversational chat, a catastrophic performance degradation was observed on Turn 2 and subsequent turns, where token-generation (decode) speeds plummeted to **$\approx 0.5\text{--}1$ tok/s** (extremely slow). However, Turn 1 (the initial prefill and single-token decode) executed at high performance ($15+$ tok/s). 
