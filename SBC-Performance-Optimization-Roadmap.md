@@ -184,6 +184,27 @@ Prefill and decode have opposite bottlenecks (see §1), so they want opposite en
 * **The tier map doubles as the engine-assignment oracle** — the same name→tier table that drives the mixed pack tells the scheduler which engine owns each tensor.
 * **Next measurement:** a **per-engine throughput bench** (NPU int8 / Mali Vulkan / CPU NEON) swept over M = 1 → 2048. This is double-duty: the M ≫ 1 end sizes the prefill compute-lead, the M = 1 end sizes the decode bandwidth-partition.
 
+### MoE-on-NPU build milestones (Branch A — NPU-centric)
+Sparse-MoE (`MUL_MAT_ID`) routed-expert GEMMs are the next big NPU-residency target. The build is staged M0 → M3; M0 is now proven viable.
+
+* **M0 — sparse-MoE expert-GEMM viability on NPU: ✅ VIABLE.** The NPU **beats CPU 3–10×** at every Qwen3-A3B expert shape with **per-expert M ≥ 8** — there is **no crossover** where CPU wins back. The new **direct int4→int8 inflate** (`ORK_DIRECT_I4`, see DMA-fill chain above) closed the old f32-repack wall by **16–30×**, which was the previous blocker; output is **bit-exact** against the CPU reference. **Dispatch rule:** chainable `gate`/`up` projections use `run_stream_i8` (async cross-core); the `down` projection uses `run_i8` — **not** `run_chain*`, which is single-core.
+* **M1 — pinned backbone + expert partition.** Keep the dense backbone resident and partition the routed experts. The **`MUL_MAT_ID` expert-persist path is the M1a implementation target**: today the mixed-`.orkpack` convert captures the **backbone + router + dense shared-expert**, but **not yet the routed `_exps` tensors** — wiring those into the pack is M1a.
+* **M2 — tile-streamed prefill double-buffer** at tile granularity (stage the next expert's tiles while the current one runs; this is where IRQ-affinity steering below becomes critical).
+* **M3 — hot-expert decode cache** (keep the most-frequently-routed experts resident to skip the swap on the common path).
+
+### 🔬 DESIGN: Newly-accepted optimization items (2026-06-26)
+These compose with the saturation threads above; ordered roughly by readiness.
+
+* **Dynamic draft sizing.** An acceptance-rate feedback loop adapts speculative draft depth — **grow on predictable text, shrink on code/reasoning** — to cut wasted full-depth compute on rejected tails. It also balances the MoE tension: a bigger draft means a bigger verify batch (more expert-swap amortization, §M2/M3) but a lower acceptance tail, so the loop tunes the sweet spot per workload.
+* **Radix-tree prefix caching (agentic/coding).** Keep the shared system-prompt / tool-definition / conversation-history KV **hot and resident across turns** so repeated prefixes skip re-prefill. Orthogonal to and composes with **PolarQuant** (shrinks KV size) and **EAGLE-3** (speeds decode). Needs an eviction policy.
+* **Paged KV cache (PagedAttention).** RAM-side paged KV — attention-over-KV runs on **CPU/GPU, not NPU IOVA**, so it sidesteps the 4 GiB IOMMU cap — eliminating long-context fragmentation. It is the **substrate the prefix cache is built on**.
+* **IRQ affinity.** Steer the **rknpu + Mali IRQs to the A55 little cores** so they don't preempt the A76 NEON prefetch pipeline. This is **distinct from the existing driver-thread big-core pin** (that pins worker threads *to* A76; this moves interrupts *off* A76). Becomes critical at **M2**, where the prefetch pipeline must run uninterrupted alongside NPU submits.
+
+### Contingency / deprioritized
+* **Lookahead / Jacobi decoding** — a **zero-draft-model fallback** to use *if* the draft footprint binds the memory budget (a draft model that's too large lowers acceptance and forces smaller verify batches). Kept as a contingency, not a current track.
+* **Mali RoPE / SwiGLU offload** — **profile-gated, low priority.** These ops are cheap and the M = 1 handoff cost to the GPU is expensive, so the offload rarely pays.
+* **NPU-IOVA paged allocator** — **already covered.** M2's uniform tile buffers plus the IOMMU's scatter→contiguous mapping give us the paging behavior; a separate allocator is redundant.
+
 ---
 
 ## 5. Development Action Plan
