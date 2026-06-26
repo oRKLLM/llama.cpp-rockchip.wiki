@@ -157,6 +157,35 @@ We have revised our remaining optimization targets based on these physical measu
 
 ---
 
+## 4b. Saturation Roadmap Threads (2026-06-26)
+
+These threads advance the **saturation endgame** — run the largest models the 32 GB RK3588 can hold by keeping all four resources (NPU, Mali GPU, CPU, memory) busy rather than racing a single engine. Validated on board `10.3.0.236`; the `ggml-ork` changes live on branch `feature/mixed-orkpack-v2` (commits `9f2d659` mixed-pack v2, `2e086b4` chain-persist, `15189076d` tier-from-source, `8bed494` TIERMAP+IMATRIX — local, unpushed).
+
+### ✅ DONE (PPL-validated): Mixed int8 / int4-NF4 `.orkpack`
+The `ggml-ork` backend now builds a **per-tensor mixed pack**: an **int8 tier** for importance-bumped tensors and **int4-NF4** (with an imatrix-weighted scale) for the bulk. The tier per tensor comes from either the source GGUF's quant types or an explicit name→tier map (`ORK_ORKPACK_TIERMAP`), combined with an importance matrix (`ORK_IMATRIX`).
+
+* **PPL (wikitext-2, Qwen3-1.7B):** mixed `fp16 + imatrix + NF4` = **11.33** vs `Q4_K_M` native **10.92**, at **~58% of the storage**. The NF4 codebook + imatrix-weighted scale recovers most of the accuracy that flat int4 loses, at well under half the bytes.
+* **Convert path now persists ALL matmul weights** (chain-persist fix, `2e086b4`) — previously chained sub-matmuls were re-derived rather than written, so the on-disk pack was incomplete.
+* **Why it matters for saturation:** the int4 bulk shrinks the source/disk + GPU/CPU-consumed footprint, which is what lets a large mixed model fit resident-by-partition (see [NPU Weight-Residency](NPU-Weight-Residency-Bypass)). Note the int4 storage win is **not** a NPU-resident-footprint win — the NPU runs int8, so w4a8 weights occupy the NPU buffer as int8 regardless.
+
+### ✅ DONE: DMA-buf fill optimization chain (`ork-driver` hot path)
+Residency loads and prefill-streaming both bottleneck on filling NPU-mapped DMA buffers. Three wins, all hardware-validated:
+
+* **Cacheable buffer + clean-before-submit (8×):** a cacheable `0x403` DMA buffer filled by the CPU then cleaned before submit runs at **~10 GB/s** vs **~1 GB/s** for the write-combine (`0x401`) path. The production weight tiles already use `0x403`; only the zero-copy `ork_dma_alloc` path was still on `0x401`.
+* **Direct int4→int8 tiled inflate (`ORK_DIRECT_I4`), 2.2–5×:** inflate packed int4 straight into the int8 tile layout, skipping the f32 round-trip. Bit-identical to the round-trip path.
+* **Next lever:** a **clean-only bsync** for the steady-state re-fill (skip the post-write invalidate when the CPU is the sole writer between submits).
+
+### 🔬 DESIGN: Phase-aware heterogeneous scheduling
+Prefill and decode have opposite bottlenecks (see §1), so they want opposite engine strategies:
+
+* **Prefill = compute-bound → NPU-centric.** The NPU's ~6 TOPS int8 dwarfs CPU NEON and Mali Vulkan. Layer latency is set by the *slowest* engine, so partitioning a matmul onto a slower engine **starves the NPU and lengthens the layer**. Instead, keep the matmul on the NPU and use the CPU/GPU to **feed and prefetch** (quant, tile, stage the next layer).
+* **Decode = bandwidth-bound → partition for additive bandwidth.** Each engine has its own slice of the shared 33.8 GB/s; splitting a tensor across NPU + GPU + CPU sums their effective bandwidth. Route **int4 tensors → GPU/CPU** (native zero-copy at that dtype) and **int8 tensors → NPU resident**.
+* **Speculation unifies the two:** EAGLE-3 verify is M = K (a prefill-shaped batch) → run the verify on the NPU in parallel with the draft on the GPU.
+* **The tier map doubles as the engine-assignment oracle** — the same name→tier table that drives the mixed pack tells the scheduler which engine owns each tensor.
+* **Next measurement:** a **per-engine throughput bench** (NPU int8 / Mali Vulkan / CPU NEON) swept over M = 1 → 2048. This is double-duty: the M ≫ 1 end sizes the prefill compute-lead, the M = 1 end sizes the decode bandwidth-partition.
+
+---
+
 ## 5. Development Action Plan
 
 To realize the next leaps in performance, our engineering efforts must focus on:
