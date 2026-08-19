@@ -210,6 +210,64 @@ These compose with the saturation threads above; ordered roughly by readiness.
 
 ---
 
+## 4c. MoE prefill: shipped win + open backend items (2026-08-19)
+
+### ✅ SHIPPED: knob-free MoE auto-profile — **1.59× native prefill** (Qwen3.6-35B-A3B)
+* **What:** a routed-MoE model (any `GGML_OP_MUL_MAT_ID`, latched at load-time graph planning) now selects the
+  measured-optimal scheme with **no environment variables**: experts stored **int4/NF4** and computed on the
+  **CPU** via a batched 4×4 NEON GEMM; attention/dense **int8 on the NPU** at prefill; **all-CPU at decode**
+  (the NPU per-submit floor loses at M=1); `.orkpack` path **derived from the model** (`ORK_PERSIST` retired).
+* **Measured** (`-t4`, governors=performance, 1024-token PPL window, board `10.3.0.236`):
+
+  | config | prefill | decode | PPL |
+  |---|---|---|---|
+  | native ggml (Q4_K experts) | 23.3 | 7.5 | 10.2058 |
+  | **ork auto-profile** | **36.9 (1.59×)** | 6.3–6.6 | 10.7718 (+5.5 %) |
+
+* **It is a trade, not a free win:** +5.5 % perplexity and ~15 % slower decode for 1.59× prefill. Prefill-heavy
+  workloads (long prompts, RAG, batch) win; decode-dominated chat may prefer `ORK_MOE_AUTO=0`.
+* **Why it wins:** prefill is compute-bound on expert *dequant*; NF4's 1-op `vqtbl` unpack is cheaper than
+  Q4_K's super-block dequant, and both experts and attention are pre-packed/resident (no per-batch re-dequant).
+* **Decode ladder for the record:** 3.60 → 4.41 (attn off the NPU at M=1) → 5.19 (fused M=1 expert gemv on a
+  **persistent OpenMP pool** — the earlier `std::thread`-per-op version spawned ~360 threads/token and measured
+  identical to the batched path) → 5.30 (one-cache-line `PRFM` prefetch) → **6.59** after the GGUF attention
+  precision change. Decode remains **native-bound**; nothing on the ork path beats it.
+
+### ✅ Completed: attention-offload correctness (`ORK_ATTN`) — still OFF by default
+Three independent defects made the offload produce garbage (PPL 10.83 → **67.86**): a **transposed B fill** in
+`ggml_backend_ork_bmm_fp16`, an **M-tile envelope overrun** in the `FLASH_ATTN_EXT` handler, and an on-NPU
+softmax whose `exp_i16` is only valid at some row counts (now opt-in via `ORK_ATTN_SM_NPU`). Fixed → PPL
+**10.7607**. Kept **off**: the offload is perf-neutral (pp64 0.96×; NPU matmul is only **11.6 %** of the pp512
+wall; operand densify/repack costs ~**2.4×** the matmul time it saves). New differential oracles
+`ork-driver/tools/re/{fa_diff_probe,bmm_diff_probe}.cpp` compare one node on the ggml CPU backend vs the ORK
+backend in ~20 s — use these instead of 6-minute model loads for any backend-math question.
+
+### ⬜ Open backend items
+* **`res=-3` "failed to decode prompt batch" at pp512** on the q8attn base, appearing *after* the per-domain
+  attention-pool change (pp512 was clean at 36.38/36.58 before). Regression or cache-drop artifact? **This
+  blocks the item below** — without a clean baseline there is no valid A/B.
+* **`ORK_ALLOW_Q4_SRC` speed probe (avoids a requantize).** `supports_op` declines any sub-5-bit source
+  (`sbits < 5.0`), so the Q4_K **`ssm_*` (GDN) projections** run on the CPU — and they are the **largest
+  CPU-backend item: 1132 ms / 31 %, n=78 ≈ 4 projections × 18 GDN layers**, while the NPU sits at ~11.6 % of
+  the wall. Gate the decline behind an env knob so they take the ordinary **W8A8-inflate** route and measure.
+  **Speed only** — Q4_K→int8 is lossy double quant, so PPL from such a run is meaningless. Do **not** use
+  `ORK_MIXED_DISPATCH` (it accepts sub-5-bit but runs **native-W4A4**, ~54× the W8A8 path — it would fake a
+  negative). If it wins, the durable fix is a model recipe, tracked on the
+  [oRKLLM orkpack-conversion page](https://github.com/oRKLLM/oRKLLM/wiki/Large-Model-Streaming-and-orkpack-Conversion).
+* **`ORK_OPPROF` per-op CPU-backend profiler** (`ggml/src/ggml-cpu/ggml-cpu.c`, env-gated, caller-side hook in
+  the graph loop, splits `MUL_MAT` into dynamic-src0 vs weight buckets) — **uncommitted**; land as a diagnostic
+  or drop. It produced the composition above: pp512 wall 42.0 s; NPU matmul 4.88 s (11.6 %);
+  `GATED_DELTA_NET` 874 ms (23.9 % of CPU-backend, n=18); `CONCAT` 687 ms; `FLASH_ATTN_EXT` 267 ms.
+* **Fold the fork's scratch WIP docs** (`ggml/src/ggml-ork/{NF4_ROUTE_WIP,FP16_BMM_DOMAIN_WIP}.md`) into wiki
+  pages and delete them.
+* **GDN offload is CLOSED** — llama.cpp emits GDN as a single fused `GGML_OP_GATED_DELTA_NET`, not chunk
+  matmuls, and an on-NPU implementation already exists on ork-driver branch `feat/gdn`, measured **1.9–4.8×
+  slower** than ggml's CPU scan for a structural reason (the chunked form needs a CPU forward-substitution
+  `(I+A)⁻¹` that the solve-free per-token recurrence never pays). Do not re-derive.
+
+Driver-side follow-ups from the same batch (fp16 M-envelope refusal, `exp_i16` envelope, int4-only `dom_dirty`)
+are tracked on the [ork-driver Optimization Roadmap, Tier 14](https://github.com/oRKLLM/ork-driver/wiki/Optimization-Roadmap#tier-14).
+
 ## 5. Development Action Plan
 
 To realize the next leaps in performance, our engineering efforts must focus on:
