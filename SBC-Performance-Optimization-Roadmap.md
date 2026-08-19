@@ -135,6 +135,14 @@ $$\text{Memory Bus Saturation} = \frac{\text{Weight Memory Traffic}}{\text{Peak 
 We have revised our remaining optimization targets based on these physical measurements, ranking them strictly by **quantitative performance potential**:
 
 ### Rank 1: Native INT4 (W4A4) Multi-M Prefill & Accuracy Suite
+
+> ⚠️ **SUPERSEDED (2026-08-19) — see [§4c](#4c-moe-prefill-shipped-win--open-backend-items-2026-08-19).** Native
+> W4A4 *compute* is not the prefill path: it measures **~54× the W8A8-inflate route**. What shipped is **route B**
+> — int4/NF4 **storage** (compact `.orkpack`, half the resident bytes) with **int8 compute** — plus NF4 experts
+> computed on the **CPU**. Additionally `ORK_QUANT=4` forces *dense* tensors to int4 too, which hits the
+> multi-domain IOVA wall (`bcreate errno=14`, crashes at M=512). Keep the accuracy-suite half of this item; the
+> "native multi-M W4A4 prefill" half is closed.
+
 * **The Opportunity:** Capitalize on the **June 19, 2026 breakthrough** which discovered how to program the NPU's native multi-row scheduler for INT4:
   1. Force PPU stride register `0x405c` to `0`.
   2. Configure logical row register: $\text{mc} = 2 \times H$.
@@ -143,6 +151,14 @@ We have revised our remaining optimization targets based on these physical measu
 * **Prerequisite (Hadamard Integration):** Pair this with a fast **activation Hadamard rotation** (QuaRot-style) to flatten outliers, reclaiming W4A4 perplexity and reducing matmul RMS error by 40–60%.
 
 ### Rank 2: CPU-NPU Async Overlap and Thread Gating
+
+> ⚠️ **MOSTLY REFUTED (2026-08-19).** The "shaves the remaining ~10 % decode gap" estimate is unsupported by
+> measurement: prefill CPU∥NPU overlap is **dead** for MoE (the CPU share was ~6 % of NPU GEMM time);
+> `OMP_WAIT_POLICY=ACTIVE` measured **flat** (5.19 vs 5.19 t/s); and in the big+little work the sleep/futex
+> variant was actively **harmful** (poll=0 cost ~2 t/s; poll=50 was needed to recover it). The real decode
+> lever turned out to be taking work *off* the NPU entirely plus the GGUF attention precision — see
+> [§4c](#4c-moe-prefill-shipped-win--open-backend-items-2026-08-19).
+
 * **The Opportunity:** Create a custom cooperative scheduler in `llama.cpp`'s threadpool.
 * **Mechanics:** While the NPU is processing a matmul, the calling CPU threads must **sleep** on a futex/wait-queue rather than spinning. This eliminates CPU-NPU thread contention, cooling down the SoC and allowing the NPU-driver thread to receive IRQ wakeups with zero latency.
 * **Potential Gain:** Shaves the remaining ~10% decode gap by eliminating per-submit CPU-NPU scheduling bubbles.
@@ -178,6 +194,15 @@ Residency loads and prefill-streaming both bottleneck on filling NPU-mapped DMA 
 * **Next lever:** a **clean-only bsync** for the steady-state re-fill (skip the post-write invalidate when the CPU is the sole writer between submits).
 
 ### 🔬 DESIGN: Phase-aware heterogeneous scheduling
+
+> ⚠️ **BOTH HALVES CONTRADICTED (2026-08-19) — see [§4c](#4c-moe-prefill-shipped-win--open-backend-items-2026-08-19).**
+> *"Prefill = compute-bound → NPU-centric"*: the 1.59× prefill win came from moving the **expert bulk to the
+> CPU** (NF4 + batched NEON), leaving the NPU only attention/dense — NPU matmul is just **11.6 %** of the pp512
+> wall. *"Decode = bandwidth-bound → partition for additive bandwidth"*: bandwidth does **not** sum usefully
+> here — a single A76 nearly saturates the bus, 1big+2little measured **slower** than 3big (1.68 vs 3.00 t/s),
+> and every decode configuration with NPU participation lost to all-CPU. Phase-awareness itself is right (and
+> shipped: prefill NPU-assisted, decode all-CPU) — the engine assignments in this section are inverted.
+
 Prefill and decode have opposite bottlenecks (see §1), so they want opposite engine strategies:
 
 * **Prefill = compute-bound → NPU-centric.** The NPU's ~6 TOPS int8 dwarfs CPU NEON and Mali Vulkan. Layer latency is set by the *slowest* engine, so partitioning a matmul onto a slower engine **starves the NPU and lengthens the layer**. Instead, keep the matmul on the NPU and use the CPU/GPU to **feed and prefetch** (quant, tile, stage the next layer).
